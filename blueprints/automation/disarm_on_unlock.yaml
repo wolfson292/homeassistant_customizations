@@ -1,0 +1,176 @@
+blueprint:
+  name: Disarm alarm on door unlock (with verify and retry)
+  description: >
+    Disarms an alarm panel when a door lock reports unlocked, then checks that
+    it really disarmed. If the door is opened while the first disarm is still in
+    progress and the alarm triggers, disarm is sent again until it works.
+
+
+    An unlock soon after arming is treated as a lock jam, not a person, and
+    leaves the alarm armed.
+  domain: automation
+  author: wolfson292
+  source_url: https://github.com/wolfson292/homeassistant_customizations/blob/main/blueprints/automation/disarm_on_unlock.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    alarm_panel:
+      name: Alarm panel
+      selector:
+        entity:
+          domain: alarm_control_panel
+    locks:
+      name: Door locks
+      description: >
+        Any of these unlocking disarms the alarm, however it was unlocked,
+        including by hand from inside. Only pick locks you trust for that.
+      selector:
+        entity:
+          domain: lock
+          multiple: true
+    disarmed_actions:
+      name: Actions when disarmed
+      description: >
+        For example, a notification. Variables you can use: lock_name, panel_state.
+      default: []
+      selector:
+        action:
+    failed_actions:
+      name: Actions when the alarm did not disarm
+      description: >
+        Runs when every retry failed. Setting a notification here is strongly
+        recommended. Variables you can use: lock_name, panel_state.
+      default: []
+      selector:
+        action:
+    recently_armed_actions:
+      name: Actions when unlocked too soon after arming
+      description: >
+        Runs when the unlock is ignored as a likely lock jam.
+        Variables you can use: lock_name, panel_state.
+      default: []
+      selector:
+        action:
+    advanced:
+      name: Advanced
+      icon: mdi:cog
+      collapsed: true
+      input:
+        disarm_code:
+          name: Disarm code
+          description: >
+            Only if your panel needs one. It is stored in plain text in the
+            automation, so remove it before sharing the automation.
+          default: ""
+          selector:
+            text:
+              type: password
+        min_armed_minutes:
+          name: Minimum time armed
+          description: Ignore an unlock if the alarm has been armed for less than this.
+          default: 3
+          selector:
+            number:
+              min: 0
+              max: 30
+              unit_of_measurement: minutes
+              mode: box
+        retry_wait:
+          name: Wait before each retry
+          default: 3
+          selector:
+            number:
+              min: 1
+              max: 30
+              unit_of_measurement: seconds
+              mode: box
+        max_retries:
+          name: Maximum retries
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 20
+              mode: box
+
+mode: single
+max_exceeded: silent
+
+variables:
+  panel: !input alarm_panel
+  code: !input disarm_code
+  min_armed_minutes: !input min_armed_minutes
+  max_retries: !input max_retries
+  lock_name: "{{ trigger.to_state.name if trigger is defined and trigger.to_state is defined else 'Door' }}"
+
+# No "for:" here on purpose. If the door is opened during a delay, the alarm
+# triggers first, the armed condition below fails, and nothing disarms it.
+triggers:
+  - trigger: state
+    entity_id: !input locks
+    to: "unlocked"
+
+conditions:
+  - condition: state
+    entity_id: !input alarm_panel
+    state:
+      - armed_home
+      - armed_away
+      - armed_night
+      - armed_vacation
+      - armed_custom_bypass
+
+actions:
+  - if:
+      - alias: Armed for long enough
+        condition: template
+        value_template: >
+          {{ (now() - states[panel].last_changed).total_seconds() >= min_armed_minutes * 60 }}
+    then:
+      - alias: First disarm
+        action: alarm_control_panel.alarm_disarm
+        target:
+          entity_id: !input alarm_panel
+        data: "{{ {'code': code | string} if code else {} }}"
+        continue_on_error: true
+      # wait_template, not wait_for_trigger: the state may already be reached.
+      - alias: Wait for the panel to disarm, or for the alarm to trigger
+        wait_template: "{{ states(panel) in ['disarmed', 'triggered'] }}"
+        timeout:
+          seconds: !input retry_wait
+        continue_on_timeout: true
+      - alias: Retry until disarmed
+        repeat:
+          while:
+            - condition: not
+              conditions:
+                - condition: state
+                  entity_id: !input alarm_panel
+                  state: disarmed
+            - condition: template
+              value_template: "{{ repeat.index <= max_retries }}"
+          sequence:
+            - action: alarm_control_panel.alarm_disarm
+              target:
+                entity_id: !input alarm_panel
+              data: "{{ {'code': code | string} if code else {} }}"
+              continue_on_error: true
+            - wait_template: "{{ is_state(panel, 'disarmed') }}"
+              timeout:
+                seconds: !input retry_wait
+              continue_on_timeout: true
+      - variables:
+          panel_state: "{{ states(panel) }}"
+      - alias: Report the real result
+        if:
+          - condition: state
+            entity_id: !input alarm_panel
+            state: disarmed
+        then: !input disarmed_actions
+        else: !input failed_actions
+    else:
+      - variables:
+          panel_state: "{{ states(panel) }}"
+      - alias: Unlocked too soon after arming
+        choose: []
+        default: !input recently_armed_actions

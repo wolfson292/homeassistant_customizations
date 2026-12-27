@@ -1,0 +1,29 @@
+# Example that uses blueprints/automation/disarm_on_unlock.yaml.
+# Import the blueprint first, then replace the entity IDs and notify action.
+alias: Disarm on unlock
+use_blueprint:
+  path: wolfson292/disarm_on_unlock.yaml
+  input:
+    alarm_panel: alarm_control_panel.home
+    locks:
+      - lock.front_door
+      - lock.garage_door
+    disarmed_actions:
+      - action: notify.notify
+        data:
+          title: Locks
+          message: "Alarm disarmed on door unlock ({{ lock_name }})"
+    failed_actions:
+      - action: notify.notify
+        data:
+          title: ALARM
+          message: >-
+            {{ lock_name }} unlocked but the alarm did NOT disarm.
+            Panel state: {{ panel_state }}. Disarm it at the panel.
+    recently_armed_actions:
+      - action: notify.notify
+        data:
+          title: ALARM
+          message: >-
+            {{ lock_name }} unlocked just after arming. Probably a lock jam,
+            not a person. Alarm left armed.
